@@ -507,8 +507,36 @@ main {
   border-left: 1px solid var(--line);
   background-image: repeating-linear-gradient(to bottom, var(--line) 0 1px, transparent 1px var(--h));
   cursor: cell;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 .cal-col.is-today { background-color: rgba(201, 162, 74, .045); }
+
+.blk-ghost {
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  z-index: 4;
+  min-height: 6px;
+  border: 1px dashed var(--gold);
+  background: rgba(201, 162, 74, .16);
+  pointer-events: none;
+  overflow: visible;
+}
+.blk-ghost span {
+  position: absolute;
+  left: 50%;
+  bottom: 100%;
+  transform: translate(-50%, -4px);
+  padding: 3px 6px;
+  font: 500 10px/1.2 var(--mono);
+  color: var(--bg);
+  background: var(--gold);
+  white-space: nowrap;
+}
+.cal-col[data-day="0"] .blk-ghost span, .cal-col[data-day="1"] .blk-ghost span { left: 0; transform: translateY(-4px); }
+.cal-col[data-day="5"] .blk-ghost span, .cal-col[data-day="6"] .blk-ghost span { left: auto; right: 0; transform: translateY(-4px); }
 
 .blk {
   --on: #111;

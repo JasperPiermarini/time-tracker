@@ -189,6 +189,7 @@ function render() {
   raf = requestAnimationFrame(() => {
     raf = 0;
     if (!state.user) return;
+    if (drag) { drag.pendingRender = true; return; } // don't wipe the calendar mid-drag
     if (state.route === "week") renderWeek();
     else if (state.route === "summary") renderSummary();
     else renderTimer();
@@ -751,6 +752,7 @@ addEventListener("scroll", hideTip, { passive: true });
 /* ─── Actions ─────────────────────────────────────────── */
 
 document.addEventListener("click", (e) => {
+  if (suppressClick) { suppressClick = false; return; } // click that ends a drag
   const el = e.target.closest("[data-action]");
   if (!el) {
     const col = e.target.closest(".cal-col");
@@ -800,6 +802,114 @@ function addEntryAt(col, clientY) {
   start.setHours(0, Math.min(Math.max(mins, 0), 1425), 0, 0);
   openEntryDialog(null, { start, end: new Date(start.getTime() + 60 * 60000) });
 }
+
+/* ─── Drag to create on the week calendar ─────────────────
+   Mouse: press on empty space and drag. Touch: press and hold (~0.35s) until the
+   ghost block appears, then drag — a quick swipe still scrolls, a tap still adds 1h.
+   Snaps to 5 minutes; on release the Add-time dialog opens with the range filled in. */
+
+let drag = null;          // { col, anchor, startMin, endMin, ghost, pendingRender }
+let pending = null;       // press that may turn into a drag
+let suppressClick = false;
+const SNAP = 5;
+const HOLD_MS = 350;
+
+function colMinutes(col, clientY) {
+  const r = col.getBoundingClientRect();
+  return Math.min(Math.max(((clientY - r.top) / r.height) * 1440, 0), 1440);
+}
+
+function beginDrag(col, clientY) {
+  const anchor = Math.min(Math.floor(colMinutes(col, clientY) / SNAP) * SNAP, 1440 - SNAP);
+  const ghost = document.createElement("div");
+  ghost.className = "blk-ghost";
+  ghost.innerHTML = "<span></span>";
+  col.appendChild(ghost);
+  drag = { col, anchor, startMin: anchor, endMin: anchor + SNAP, ghost, pendingRender: false };
+  hideTip();
+  navigator.vibrate?.(10);
+  updateDrag(clientY);
+}
+
+function updateDrag(clientY) {
+  const { col, anchor, ghost } = drag;
+  // Auto-scroll when the pointer nears the edge of the calendar viewport.
+  const sc = col.closest(".cal-scroll");
+  const sr = sc.getBoundingClientRect();
+  if (clientY < sr.top + 28) sc.scrollTop -= 12;
+  else if (clientY > sr.bottom - 28) sc.scrollTop += 12;
+
+  const cur = Math.round(colMinutes(col, clientY) / SNAP) * SNAP;
+  if (cur > anchor) { drag.startMin = anchor; drag.endMin = cur; }
+  else { drag.startMin = Math.min(cur, anchor); drag.endMin = anchor + SNAP; }
+  ghost.style.top = `${(drag.startMin / 1440) * 100}%`;
+  ghost.style.height = `${((drag.endMin - drag.startMin) / 1440) * 100}%`;
+  const day = addDays(state.weekStart, +col.dataset.day);
+  const t = (m) => { const d = new Date(day); d.setHours(0, m, 0, 0); return fmtTime(d); };
+  ghost.firstChild.textContent = `${t(drag.startMin)} – ${t(drag.endMin)} · ${fmtDur((drag.endMin - drag.startMin) * 60000)}`;
+}
+
+function endDrag(commit) {
+  const d = drag;
+  drag = null;
+  d.ghost.remove();
+  if (commit) {
+    suppressClick = true;
+    setTimeout(() => { suppressClick = false; }, 400);
+    const day = addDays(state.weekStart, +d.col.dataset.day);
+    const start = new Date(day); start.setHours(0, d.startMin, 0, 0);
+    const end = new Date(day); end.setHours(0, d.endMin, 0, 0);
+    openEntryDialog(null, { start, end });
+  }
+  if (d.pendingRender) render();
+}
+
+function cancelPending() {
+  if (pending?.timer) clearTimeout(pending.timer);
+  pending = null;
+}
+
+document.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0 || drag) return;
+  const col = e.target.closest(".cal-col");
+  if (!col || e.target.closest("[data-action]")) return;
+  pending = { col, x: e.clientX, y: e.clientY, id: e.pointerId, type: e.pointerType };
+  if (e.pointerType === "touch") {
+    pending.timer = setTimeout(() => {
+      const p = pending;
+      pending = null;
+      if (p) beginDrag(p.col, p.lastY ?? p.y);
+    }, HOLD_MS);
+  }
+});
+
+document.addEventListener("pointermove", (e) => {
+  if (drag) { e.preventDefault(); updateDrag(e.clientY); return; }
+  if (!pending || e.pointerId !== pending.id) return;
+  const moved = Math.hypot(e.clientX - pending.x, e.clientY - pending.y);
+  pending.lastY = e.clientY;
+  if (pending.type === "touch") { if (moved > 8) cancelPending(); } // it's a scroll
+  else if (moved > 4) {
+    const p = pending;
+    pending = null;
+    beginDrag(p.col, p.y);
+    updateDrag(e.clientY);
+  }
+});
+
+document.addEventListener("pointerup", () => {
+  cancelPending();
+  if (drag) endDrag(true);
+});
+document.addEventListener("pointercancel", () => {
+  cancelPending();
+  if (drag) endDrag(false);
+});
+
+// iOS: once the hold has armed a drag, stop the page/calendar from scrolling under the finger.
+document.addEventListener("touchmove", (e) => { if (drag) e.preventDefault(); }, { passive: false });
+// …and keep the long-press from opening the system callout / text selection.
+document.addEventListener("contextmenu", (e) => { if (drag || e.target.closest(".cal-col")) e.preventDefault(); });
 
 function defaultNewRange() {
   const end = new Date();
