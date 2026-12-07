@@ -32,12 +32,19 @@ const state = {
   showArchived: false,
   calScroll: { key: null, top: 0 },
   lastWeekRender: 0,
+  summary: null,     // entries for the summary range; null while loading
+  summaryRange: loadPref("summaryRange", "12w"),
+  lastSummaryRender: 0,
 };
+
+// [key, label, weeks] — null weeks means all time
+const RANGES = [["4w", "4 wks", 4], ["12w", "12 wks", 12], ["26w", "6 mo", 26], ["52w", "1 yr", 52], ["all", "All", null]];
 
 let store = null;
 let unsubs = [];
 let unsubNowWeek = null;
 let unsubViewWeek = null;
+let unsubSummary = null;
 
 /* ─── Boot ─────────────────────────────────────────── */
 
@@ -78,7 +85,9 @@ function endSubscriptions() {
   unsubs = [];
   unsubNowWeek?.();
   unsubViewWeek?.();
-  unsubNowWeek = unsubViewWeek = null;
+  unsubSummary?.();
+  unsubNowWeek = unsubViewWeek = unsubSummary = null;
+  state.summary = null;
 }
 
 // A range query on `start` misses entries that began before the week; the pad catches overnight ones.
@@ -97,6 +106,28 @@ function subscribeViewWeek() {
   unsubViewWeek?.();
   state.viewWeek = [];
   unsubViewWeek = watchWeek(state.weekStart, (list) => { state.viewWeek = list; render(); });
+}
+
+// Week-aligned range ending with the current week. start is null for "all time".
+function summaryBounds() {
+  const thisWeek = startOfWeek(new Date());
+  const weeks = (RANGES.find((r) => r[0] === state.summaryRange) || RANGES[1])[2];
+  return { start: weeks ? addDays(thisWeek, -7 * (weeks - 1)) : null, end: addDays(thisWeek, 7) };
+}
+
+// Only listens while the summary page is open, so long ranges don't stream in the background.
+function subscribeSummary() {
+  unsubSummary?.();
+  state.summary = null;
+  const { start, end } = summaryBounds();
+  const from = start ? addDays(start, -2) : new Date(2000, 0, 1);
+  unsubSummary = store.watchRange(from, end, (list) => { state.summary = list; render(); }, onErr);
+}
+
+function unsubscribeSummary() {
+  unsubSummary?.();
+  unsubSummary = null;
+  state.summary = null;
 }
 
 /* ─── Login ─────────────────────────────────────────── */
@@ -125,8 +156,11 @@ $("#loginForm").addEventListener("submit", async (e) => {
 
 function route() {
   const r = location.hash.replace(/^#\/?/, "");
-  state.route = r === "week" ? "week" : "timer";
+  state.route = ["week", "summary"].includes(r) ? r : "timer";
   $$(".nav a").forEach((a) => a.classList.toggle("active", a.dataset.route === state.route));
+  if (state.route === "summary") { if (!unsubSummary) subscribeSummary(); }
+  else unsubscribeSummary();
+  hideTip();
   view.innerHTML = "";
   render();
   window.scrollTo(0, 0);
@@ -140,6 +174,7 @@ function render() {
     raf = 0;
     if (!state.user) return;
     if (state.route === "week") renderWeek();
+    else if (state.route === "summary") renderSummary();
     else renderTimer();
   });
 }
@@ -180,6 +215,19 @@ function renderTimer() {
       </button>
       ${state.showArchived ? `<div class="tiles tiles-archived">${archived.map((t) => tileHtml(t, false, true)).join("")}</div>` : ""}
     ` : ""}
+
+    <section class="day-total">
+      <h2 class="section-title">Today</h2>
+      <div class="day-total-row">
+        <div>
+          <p class="eyebrow">${fmtDate(new Date(), { weekday: "long", month: "short", day: "numeric" })}</p>
+          <div class="day-total-num" data-day-total>0m</div>
+        </div>
+        <div class="day-total-meta" data-day-meta></div>
+      </div>
+      <div class="stack" data-day-stack aria-hidden="true"></div>
+      <ul class="day-legend" data-day-legend></ul>
+    </section>
   `;
   updateLive();
 }
@@ -224,6 +272,21 @@ function updateLive() {
   const clock = $("[data-clock]", view);
   if (clock) clock.textContent = elapsed;
   $$("[data-elapsed]", view).forEach((el) => { el.textContent = elapsed; });
+
+  // Today's total, across every task (archived/deleted included, so it always matches the week view).
+  const dayRows = Object.entries(today).filter(([, ms]) => ms >= 1000)
+    .map(([id, ms]) => ({ task: taskById(id) || unknownTask(id), ms }))
+    .sort((a, b) => b.ms - a.ms);
+  const dayMs = dayRows.reduce((a, r) => a + r.ms, 0);
+  const weekMs = Object.values(week).reduce((a, b) => a + b, 0);
+  const totalEl = $("[data-day-total]", view);
+  if (!totalEl) return;
+  totalEl.textContent = fmtDur(dayMs);
+  $("[data-day-meta]", view).innerHTML = `${dayRows.length} task${dayRows.length === 1 ? "" : "s"} today<br>${fmtDur(weekMs)} this week`;
+  $("[data-day-stack]", view).innerHTML = dayRows.map((r) => `<i style="--c:${r.task.color};flex:${r.ms}"></i>`).join("");
+  $("[data-day-legend]", view).innerHTML = dayRows.length
+    ? dayRows.map((r) => `<li><i class="sw" style="--c:${r.task.color}"></i><span>${esc(r.task.name)}</span><b>${fmtDur(r.ms)}</b></li>`).join("")
+    : `<li class="muted">Nothing tracked yet today.</li>`;
 }
 
 /* ─── Week page ─────────────────────────────────────────── */
@@ -368,6 +431,265 @@ function renderWeek() {
   sc.addEventListener("scroll", () => { state.calScroll.top = sc.scrollTop; }, { passive: true });
 }
 
+/* ─── Summary page ─────────────────────────────────────────── */
+
+function renderSummary() {
+  state.lastSummaryRender = Date.now();
+  const rangeBar = `
+    <div class="summary-head">
+      <div>
+        <p class="eyebrow">Summary</p>
+        <h1>${esc(summaryTitle())}</h1>
+      </div>
+      <div class="seg" role="group" aria-label="Time range">
+        ${RANGES.map(([k, label]) => `<button class="${k === state.summaryRange ? "active" : ""}" data-action="range" data-range="${k}" aria-pressed="${k === state.summaryRange}">${label}</button>`).join("")}
+      </div>
+    </div>`;
+
+  if (state.summary === null) {
+    view.innerHTML = `${rangeBar}<p class="empty">Loading…</p>`;
+    return;
+  }
+
+  const now = new Date();
+  const today0 = startOfDay(now);
+  const tomorrow = addDays(today0, 1);
+  const entries = merged(state.summary);
+  const bounds = summaryBounds();
+  const end = bounds.end;
+  const firstStart = entries.reduce((m, e) => (e.start < m ? e.start : m), now);
+  // Averages count from the later of the range start and the week you started tracking.
+  const effStart = bounds.start && bounds.start > startOfWeek(firstStart) ? bounds.start : startOfWeek(firstStart);
+  const WEEK_MS = 7 * 864e5;
+  const weeksCount = Math.max(1, Math.round((startOfWeek(now) - effStart) / WEEK_MS) + 1);
+  const byMonth = weeksCount > 60;
+
+  const taskMs = {}, taskSessions = {}, dayMs = {}, weekMs = {}, bucket = {};
+  const weekdayMs = Array(7).fill(0);
+  for (const e of entries) {
+    const eEnd = e.end || now;
+    let d = startOfDay(e.start < effStart ? effStart : e.start);
+    let counted = false;
+    while (d < eEnd && d < end) {
+      const next = addDays(d, 1);
+      const ms = overlap(e, d, next);
+      if (ms > 0) {
+        counted = true;
+        const dk = d.getTime();
+        const wk = startOfWeek(d).getTime();
+        const bk = byMonth ? new Date(d.getFullYear(), d.getMonth(), 1).getTime() : wk;
+        taskMs[e.taskId] = (taskMs[e.taskId] || 0) + ms;
+        dayMs[dk] = (dayMs[dk] || 0) + ms;
+        weekMs[wk] = (weekMs[wk] || 0) + ms;
+        ((bucket[bk] ||= {})[e.taskId] = (bucket[bk][e.taskId] || 0) + ms);
+        weekdayMs[(d.getDay() + 6) % 7] += ms;
+      }
+      d = next;
+    }
+    if (counted) taskSessions[e.taskId] = (taskSessions[e.taskId] || 0) + 1;
+  }
+
+  const rows = Object.entries(taskMs)
+    .map(([id, ms]) => ({ id, task: taskById(id) || unknownTask(id), ms, sessions: taskSessions[id] || 0 }))
+    .sort((a, b) => b.ms - a.ms);
+  const total = rows.reduce((a, r) => a + r.ms, 0);
+
+  if (!total) {
+    view.innerHTML = `${rangeBar}<p class="empty">No time recorded in this range yet.</p>`;
+    return;
+  }
+
+  // Headline numbers
+  const activeDays = Object.values(dayMs).filter((ms) => ms > 0).length;
+  const daysInPeriod = Math.max(1, Math.round((tomorrow - effStart) / 864e5));
+  const [bestWeekKey, bestWeekMs] = Object.entries(weekMs).reduce((m, kv) => (kv[1] > m[1] ? kv : m), [null, 0]);
+  const avgWeek = total / weeksCount;
+  const stats = [
+    ["Total", `${fmtHours(total)}<small>h</small>`, `${weeksCount} week${weeksCount === 1 ? "" : "s"}`],
+    ["Avg / week", `${fmtHours(avgWeek)}<small>h</small>`, "incl. this week"],
+    ["Avg / active day", fmtDur(total / activeDays), `${activeDays} of ${daysInPeriod} days`],
+    ["Best week", `${fmtHours(bestWeekMs)}<small>h</small>`, bestWeekKey ? `Week of ${fmtDate(new Date(+bestWeekKey), { month: "short", day: "numeric" })}` : ""],
+  ];
+
+  // Trend buckets: weekly, or monthly for very long ranges
+  const buckets = [];
+  for (let b = byMonth ? new Date(effStart.getFullYear(), effStart.getMonth(), 1) : new Date(effStart);
+    b < end;
+    b = byMonth ? new Date(b.getFullYear(), b.getMonth() + 1, 1) : addDays(b, 7)) {
+    const per = bucket[b.getTime()] || {};
+    const segs = rows.filter((r) => per[r.id]).map((r) => ({ color: r.task.color, name: r.task.name, ms: per[r.id] }));
+    const sum = segs.reduce((a, s) => a + s.ms, 0);
+    const label = byMonth ? fmtDate(b, { month: "short", year: "2-digit" }) : fmtDate(b, { month: "short", day: "numeric" });
+    buckets.push({
+      label, segs, total: sum,
+      tip: `${byMonth ? fmtDate(b, { month: "long", year: "numeric" }) : `Week of ${label}`}: ${fmtDur(sum)}` +
+        segs.map((s) => `\n${s.name}: ${fmtDur(s.ms)}`).join(""),
+    });
+  }
+
+  // Weekday averages over the number of each weekday that has passed in the period
+  const weekdayCount = Array(7).fill(0);
+  for (let d = new Date(effStart); d < tomorrow; d = addDays(d, 1)) weekdayCount[(d.getDay() + 6) % 7]++;
+  const weekdayBuckets = weekdayMs.map((ms, i) => {
+    const avg = weekdayCount[i] ? ms / weekdayCount[i] : 0;
+    const name = fmtDate(addDays(startOfWeek(now), i), { weekday: "short" });
+    return { label: name, total: avg, segs: avg ? [{ color: "var(--gold)", ms: avg }] : [], tip: `${name}: ${fmtDur(avg)} on average` };
+  });
+
+  view.innerHTML = `
+    ${rangeBar}
+
+    <div class="stats">
+      ${stats.map(([label, value, sub]) => `
+        <div class="stat"><p class="eyebrow">${label}</p><div class="stat-value">${value}</div><p class="stat-sub">${esc(sub)}</p></div>`).join("")}
+    </div>
+
+    <h2 class="section-title">By task</h2>
+    <div class="pie-wrap">
+      ${donutSvg(rows, total)}
+      <ul class="bd pie-legend">
+        ${rows.map((r) => `
+          <li style="--c:${r.task.color}" data-tip="${esc(`${r.task.name}: ${fmtDur(r.ms)} (${pct(r.ms, total)})`)}">
+            <i class="sw"></i>
+            <span class="bd-name">${esc(r.task.name)}</span>
+            <span class="bd-time">${fmtDur(r.ms)}</span>
+            <span class="bd-pct">${pct(r.ms, total)}</span>
+          </li>`).join("")}
+      </ul>
+    </div>
+
+    <h2 class="section-title">${byMonth ? "Per month" : "Per week"}</h2>
+    ${barChart(buckets, { avg: byMonth ? 0 : avgWeek })}
+    <ul class="chart-legend">
+      ${rows.length > 1 ? rows.map((r) => `<li><i class="sw" style="--c:${r.task.color}"></i>${esc(r.task.name)}</li>`).join("") : ""}
+      ${byMonth ? "" : `<li class="legend-avg"><i class="dash"></i>Avg ${fmtHours(avgWeek)}h / week</li>`}
+    </ul>
+
+    <h2 class="section-title">Average day of week</h2>
+    ${barChart(weekdayBuckets, { labelEvery: 1 })}
+
+    <h2 class="section-title">Details</h2>
+    <div class="matrix-wrap">
+      <table class="matrix summary-table">
+        <thead><tr><th>Task</th><th>Total</th><th>Share</th><th>Avg / wk</th><th>Sessions</th><th>Avg session</th></tr></thead>
+        <tbody>
+          ${rows.map((r) => `
+            <tr>
+              <td><i class="sw" style="--c:${r.task.color}"></i>${esc(r.task.name)}${r.task.archived ? ` <span class="muted">(archived)</span>` : ""}</td>
+              <td class="col-total">${fmtHM(r.ms)}</td>
+              <td>${pct(r.ms, total)}</td>
+              <td>${fmtHM(r.ms / weeksCount)}</td>
+              <td>${r.sessions}</td>
+              <td>${fmtHM(r.ms / (r.sessions || 1))}</td>
+            </tr>`).join("")}
+        </tbody>
+        <tfoot><tr><td>Total</td><td>${fmtHM(total)}</td><td>100%</td><td>${fmtHM(avgWeek)}</td>
+          <td>${rows.reduce((a, r) => a + r.sessions, 0)}</td><td>${fmtHM(total / (rows.reduce((a, r) => a + r.sessions, 0) || 1))}</td></tr></tfoot>
+      </table>
+    </div>
+  `;
+}
+
+function summaryTitle() {
+  const { start, end } = summaryBounds();
+  const last = addDays(end, -1);
+  if (!start) return "All time";
+  const opts = { month: "short", day: "numeric" };
+  const s = fmtDate(start, start.getFullYear() === last.getFullYear() ? opts : { ...opts, year: "numeric" });
+  return `${s} – ${fmtDate(last, { ...opts, year: "numeric" })}`;
+}
+
+// Donut with a 2px surface gap between slices; more than 8 tasks fold into "Other".
+function donutSvg(rows, total) {
+  let slices = rows.map((r) => ({ name: r.task.name, color: r.task.color, ms: r.ms }));
+  if (slices.length > 8) {
+    const rest = slices.slice(7).reduce((a, s) => a + s.ms, 0);
+    slices = [...slices.slice(0, 7), { name: "Other", color: "#5a5750", ms: rest }];
+  }
+  const R = 92, r = 60, C = 100;
+  const pt = (a, rad) => `${(C + rad * Math.sin(a)).toFixed(2)} ${(C - rad * Math.cos(a)).toFixed(2)}`;
+  let a0 = 0;
+  const paths = slices.map((s) => {
+    const tip = esc(`${s.name}: ${fmtDur(s.ms)} (${pct(s.ms, total)})`);
+    if (slices.length === 1) {
+      return `<circle cx="${C}" cy="${C}" r="${(R + r) / 2}" fill="none" stroke="${s.color}" stroke-width="${R - r}" data-tip="${tip}"/>`;
+    }
+    const a1 = a0 + (s.ms / total) * Math.PI * 2;
+    const large = a1 - a0 > Math.PI ? 1 : 0;
+    const d = `M${pt(a0, R)}A${R} ${R} 0 ${large} 1 ${pt(a1, R)}L${pt(a1, r)}A${r} ${r} 0 ${large} 0 ${pt(a0, r)}Z`;
+    a0 = a1;
+    return `<path d="${d}" fill="${s.color}" data-tip="${tip}"/>`;
+  }).join("");
+  return `
+    <div class="donut">
+      <svg viewBox="0 0 200 200" role="img" aria-label="Share of time by task">
+        <g stroke="var(--bg)" stroke-width="2" stroke-linejoin="round">${paths}</g>
+        <circle cx="${C}" cy="${C}" r="${r - 8}" fill="none" stroke="var(--gold-dim)" stroke-width=".5"/>
+      </svg>
+      <div class="donut-center"><b>${fmtHours(total)}</b><span>hours</span></div>
+    </div>`;
+}
+
+// Stacked column chart in HTML so it reflows to any width. Values are ms; the axis is in hours.
+function barChart(buckets, { avg = 0, labelEvery = 0 } = {}) {
+  const maxMs = Math.max(avg, ...buckets.map((b) => b.total), 3600000);
+  const maxH = maxMs / 3600000;
+  const step = [0.5, 1, 2, 5, 10, 20, 25, 50, 100].find((s) => maxH / s <= 4) || 200;
+  const top = Math.ceil(maxH / step) * step;
+  const ticks = [];
+  for (let v = step; v <= top + 1e-9; v += step) ticks.push(v);
+  const every = labelEvery || Math.max(1, Math.ceil(buckets.length / 8));
+  const y = (ms) => (ms / 3600000 / top) * 100;
+  return `
+    <div class="bars">
+      <div class="bars-plot">
+        ${ticks.map((v) => `<div class="bars-grid" style="bottom:${(v / top) * 100}%"><span>${+v.toFixed(1)}h</span></div>`).join("")}
+        ${avg ? `<div class="bars-avg" style="bottom:${y(avg)}%"></div>` : ""}
+        <div class="bars-cols">
+          ${buckets.map((b) => `
+            <div class="bar-col" data-tip="${esc(b.tip)}">
+              <div class="bar-stack" style="height:${y(b.total)}%">
+                ${b.segs.map((s) => `<i style="--c:${s.color};flex:${s.ms}"></i>`).join("")}
+              </div>
+            </div>`).join("")}
+        </div>
+      </div>
+      <div class="bars-x">
+        ${buckets.map((b, i) => `<span>${i % every === 0 ? esc(b.label) : ""}</span>`).join("")}
+      </div>
+    </div>`;
+}
+
+/* ─── Tooltip ─────────────────────────────────────────── */
+
+const tip = document.createElement("div");
+tip.className = "tip";
+tip.setAttribute("role", "tooltip");
+document.body.append(tip);
+
+function showTip(el, x, y) {
+  tip.textContent = el.dataset.tip;
+  tip.classList.add("show");
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  tip.style.left = `${Math.min(Math.max(8, x - w / 2), innerWidth - w - 8)}px`;
+  tip.style.top = `${y - h - 14 < 8 ? y + 18 : y - h - 14}px`;
+}
+function hideTip() { tip.classList.remove("show"); }
+
+view.addEventListener("pointermove", (e) => {
+  const el = e.target.closest("[data-tip]");
+  if (el) showTip(el, e.clientX, e.clientY);
+  else hideTip();
+});
+// On touch, a tap shows the tip and it stays until the next tap elsewhere.
+document.addEventListener("pointerdown", (e) => {
+  const el = view.contains(e.target) && e.target.closest("[data-tip]");
+  if (el) showTip(el, e.clientX, e.clientY);
+  else hideTip();
+});
+view.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") hideTip(); });
+addEventListener("scroll", hideTip, { passive: true });
+
 /* ─── Actions ─────────────────────────────────────────── */
 
 document.addEventListener("click", (e) => {
@@ -385,6 +707,12 @@ document.addEventListener("click", (e) => {
     case "edit-task": openTaskDialog(taskById(id)); break;
     case "toggle-archived": state.showArchived = !state.showArchived; render(); break;
     case "week": changeWeek(+el.dataset.dir); break;
+    case "range":
+      state.summaryRange = el.dataset.range;
+      savePref("summaryRange", state.summaryRange);
+      subscribeSummary();
+      render();
+      break;
     case "add-entry": openEntryDialog(null, defaultNewRange()); break;
     case "edit-entry": openEntryDialog(entryById(id)); break;
     case "close-dialog": el.closest("dialog").close(); break;
@@ -558,11 +886,17 @@ for (const dlg of [taskDlg, entryDlg]) {
 
 /* ─── Ticker ─────────────────────────────────────────── */
 
+let dayKey = new Date().toDateString();
 setInterval(() => {
   if (!state.user) return;
-  if (startOfWeek(new Date()).getTime() !== state.nowWeekKey) subscribeNowWeek();
+  if (startOfWeek(new Date()).getTime() !== state.nowWeekKey) {
+    subscribeNowWeek();
+    if (unsubSummary) subscribeSummary();   // the summary range is anchored to the current week
+  }
+  if (new Date().toDateString() !== dayKey) { dayKey = new Date().toDateString(); render(); }
   updateLive();
   if (state.route === "week" && state.running.length && Date.now() - state.lastWeekRender > 30000) render();
+  if (state.route === "summary" && state.running.length && Date.now() - state.lastSummaryRender > 60000) render();
 }, 1000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden && state.user) render(); });
 
@@ -591,7 +925,16 @@ function startOfWeek(d) { const x = startOfDay(d); x.setDate(x.getDate() - ((x.g
 function addDays(d, n) { const x = new Date(d); x.setDate(x.getDate() + n); return x; }
 function sameDay(a, b) { return a.toDateString() === b.toDateString(); }
 
+// Per-browser UI preferences only; storage can be unavailable (private mode), so never rely on it.
+function loadPref(key, fallback) {
+  try { return localStorage.getItem(`tempo.${key}`) || fallback; } catch { return fallback; }
+}
+function savePref(key, value) {
+  try { localStorage.setItem(`tempo.${key}`, value); } catch { /* ignore */ }
+}
+
 const pad = (n) => String(n).padStart(2, "0");
+const pct = (part, whole) => `${Math.round((part / whole) * 100)}%`;
 function fmtClock(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
   return `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`;

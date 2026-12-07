@@ -19,9 +19,11 @@ function seed() {
   const plan = [
     [0, 9, 0, 11, 30], [1, 11, 45, 12, 30], [3, 13, 30, 16, 0], [2, 16, 0, 16, 40], [4, 16, 45, 17, 30],
   ];
-  for (let day = 0; day < 7; day++) {
+  for (let day = -140; day < 7; day++) {   // ~20 weeks of history for the summary page
+    const weekday = (day % 7 + 7) % 7;
+    if (day < 0 && weekday > 4 && (day * 7) % 5) continue;   // mostly weekdays
     for (const [t, h1, m1, h2, m2] of plan) {
-      if ((day + t) % 3 === 2) continue;
+      if ((((day * 3 + t * 5) % 7) + 7) % 7 < 2) continue;
       const s = new Date(monday); s.setDate(s.getDate() + day); s.setHours(h1, m1 + (day * 7) % 20, 0, 0);
       const e = new Date(monday); e.setDate(e.getDate() + day); e.setHours(h2, m2, 0, 0);
       if (e > now) continue;
