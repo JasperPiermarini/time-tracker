@@ -34,6 +34,8 @@ const state = {
   lastWeekRender: 0,
   summary: null,     // entries for the summary range; null while loading
   summaryRange: loadPref("summaryRange", "12w"),
+  customFrom: loadPref("customFrom", ""),   // "YYYY-MM-DD"
+  customTo: loadPref("customTo", ""),
   lastSummaryRender: 0,
 };
 
@@ -108,8 +110,13 @@ function subscribeViewWeek() {
   unsubViewWeek = watchWeek(state.weekStart, (list) => { state.viewWeek = list; render(); });
 }
 
-// Week-aligned range ending with the current week. start is null for "all time".
+// Presets: week-aligned, ending with the current week; start is null for "all time".
+// Custom: whole days from customFrom through customTo (inclusive).
 function summaryBounds() {
+  if (state.summaryRange === "custom") {
+    const [a, b] = customDates();
+    return { start: a, end: addDays(b, 1), custom: true };
+  }
   const thisWeek = startOfWeek(new Date());
   const weeks = (RANGES.find((r) => r[0] === state.summaryRange) || RANGES[1])[2];
   return { start: weeks ? addDays(thisWeek, -7 * (weeks - 1)) : null, end: addDays(thisWeek, 7) };
@@ -122,6 +129,15 @@ function subscribeSummary() {
   const { start, end } = summaryBounds();
   const from = start ? addDays(start, -2) : new Date(2000, 0, 1);
   unsubSummary = store.watchRange(from, end, (list) => { state.summary = list; render(); }, onErr);
+}
+
+// Custom range dates, defaulting to the 1st of this month → today, and swapped if entered backwards.
+function customDates() {
+  const today = startOfDay(new Date());
+  let a = fromDateInput(state.customFrom) || new Date(today.getFullYear(), today.getMonth(), 1);
+  let b = fromDateInput(state.customTo) || today;
+  if (a > b) [a, b] = [b, a];
+  return [a, b];
 }
 
 function unsubscribeSummary() {
@@ -435,19 +451,40 @@ function renderWeek() {
 
 function renderSummary() {
   state.lastSummaryRender = Date.now();
-  const rangeBar = `
-    <div class="summary-head">
-      <div>
-        <p class="eyebrow">Summary</p>
-        <h1>${esc(summaryTitle())}</h1>
+
+  // The range controls are built once per visit and only synced afterwards, so date pickers
+  // keep focus while their results below are redrawn.
+  if (!$("#sum-body", view)) {
+    const [a, b] = customDates();
+    state.customFrom = toDateInput(a);   // keep state in step with what the boxes show
+    state.customTo = toDateInput(b);
+    view.innerHTML = `
+      <div class="summary-head">
+        <div>
+          <p class="eyebrow">Summary</p>
+          <h1 data-sum-title></h1>
+        </div>
+        <div class="seg" role="group" aria-label="Time range">
+          ${[...RANGES, ["custom", "Custom"]].map(([k, label]) => `<button data-action="range" data-range="${k}">${label}</button>`).join("")}
+        </div>
       </div>
-      <div class="seg" role="group" aria-label="Time range">
-        ${RANGES.map(([k, label]) => `<button class="${k === state.summaryRange ? "active" : ""}" data-action="range" data-range="${k}" aria-pressed="${k === state.summaryRange}">${label}</button>`).join("")}
+      <div class="custom-range" data-custom-row>
+        <label class="field"><span>From</span><input type="date" name="from" value="${toDateInput(a)}"></label>
+        <label class="field"><span>To</span><input type="date" name="to" value="${toDateInput(b)}"></label>
       </div>
-    </div>`;
+      <div id="sum-body"></div>`;
+  }
+  $("[data-sum-title]", view).textContent = summaryTitle();
+  $$("[data-range]", view).forEach((btn) => {
+    const on = btn.dataset.range === state.summaryRange;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", on);
+  });
+  $("[data-custom-row]", view).hidden = state.summaryRange !== "custom";
+  const body = $("#sum-body", view);
 
   if (state.summary === null) {
-    view.innerHTML = `${rangeBar}<p class="empty">Loading…</p>`;
+    body.innerHTML = `<p class="empty">Loading…</p>`;
     return;
   }
 
@@ -458,10 +495,16 @@ function renderSummary() {
   const bounds = summaryBounds();
   const end = bounds.end;
   const firstStart = entries.reduce((m, e) => (e.start < m ? e.start : m), now);
-  // Averages count from the later of the range start and the week you started tracking.
-  const effStart = bounds.start && bounds.start > startOfWeek(firstStart) ? bounds.start : startOfWeek(firstStart);
+  const custom = !!bounds.custom;
+  // Presets average from the later of the range start and the week you started tracking;
+  // a custom range is taken exactly as chosen.
+  const effStart = custom ? bounds.start
+    : bounds.start && bounds.start > startOfWeek(firstStart) ? bounds.start : startOfWeek(firstStart);
+  const effEnd = end < tomorrow ? end : tomorrow;   // days that haven't happened yet don't count
+  const daysInPeriod = Math.max(1, Math.round((effEnd - effStart) / 864e5));
   const WEEK_MS = 7 * 864e5;
-  const weeksCount = Math.max(1, Math.round((startOfWeek(now) - effStart) / WEEK_MS) + 1);
+  // A custom range under a week counts as one week, so the weekly average never exceeds the total.
+  const weeksCount = custom ? Math.max(1, daysInPeriod / 7) : Math.max(1, Math.round((startOfWeek(now) - effStart) / WEEK_MS) + 1);
   const byMonth = weeksCount > 60;
 
   const taskMs = {}, taskSessions = {}, dayMs = {}, weekMs = {}, bucket = {};
@@ -495,26 +538,26 @@ function renderSummary() {
   const total = rows.reduce((a, r) => a + r.ms, 0);
 
   if (!total) {
-    view.innerHTML = `${rangeBar}<p class="empty">No time recorded in this range yet.</p>`;
+    body.innerHTML = `<p class="empty">No time recorded in this range.</p>`;
     return;
   }
 
   // Headline numbers
   const activeDays = Object.values(dayMs).filter((ms) => ms > 0).length;
-  const daysInPeriod = Math.max(1, Math.round((tomorrow - effStart) / 864e5));
   const [bestWeekKey, bestWeekMs] = Object.entries(weekMs).reduce((m, kv) => (kv[1] > m[1] ? kv : m), [null, 0]);
   const avgWeek = total / weeksCount;
   const stats = [
-    ["Total", `${fmtHours(total)}<small>h</small>`, `${weeksCount} week${weeksCount === 1 ? "" : "s"}`],
-    ["Avg / week", `${fmtHours(avgWeek)}<small>h</small>`, "incl. this week"],
+    ["Total", `${fmtHours(total)}<small>h</small>`,
+      custom ? `${daysInPeriod} day${daysInPeriod === 1 ? "" : "s"}` : `${weeksCount} week${weeksCount === 1 ? "" : "s"}`],
+    ["Avg / week", `${fmtHours(avgWeek)}<small>h</small>`, custom ? (daysInPeriod < 7 ? "range under a week" : `over ${+weeksCount.toFixed(1)} weeks`) : "incl. this week"],
     ["Avg / active day", fmtDur(total / activeDays), `${activeDays} of ${daysInPeriod} days`],
     ["Best week", `${fmtHours(bestWeekMs)}<small>h</small>`, bestWeekKey ? `Week of ${fmtDate(new Date(+bestWeekKey), { month: "short", day: "numeric" })}` : ""],
   ];
 
   // Trend buckets: weekly, or monthly for very long ranges
   const buckets = [];
-  for (let b = byMonth ? new Date(effStart.getFullYear(), effStart.getMonth(), 1) : new Date(effStart);
-    b < end;
+  for (let b = byMonth ? new Date(effStart.getFullYear(), effStart.getMonth(), 1) : startOfWeek(effStart);
+    b < effEnd;
     b = byMonth ? new Date(b.getFullYear(), b.getMonth() + 1, 1) : addDays(b, 7)) {
     const per = bucket[b.getTime()] || {};
     const segs = rows.filter((r) => per[r.id]).map((r) => ({ color: r.task.color, name: r.task.name, ms: per[r.id] }));
@@ -529,16 +572,14 @@ function renderSummary() {
 
   // Weekday averages over the number of each weekday that has passed in the period
   const weekdayCount = Array(7).fill(0);
-  for (let d = new Date(effStart); d < tomorrow; d = addDays(d, 1)) weekdayCount[(d.getDay() + 6) % 7]++;
+  for (let d = new Date(effStart); d < effEnd; d = addDays(d, 1)) weekdayCount[(d.getDay() + 6) % 7]++;
   const weekdayBuckets = weekdayMs.map((ms, i) => {
     const avg = weekdayCount[i] ? ms / weekdayCount[i] : 0;
     const name = fmtDate(addDays(startOfWeek(now), i), { weekday: "short" });
     return { label: name, total: avg, segs: avg ? [{ color: "var(--gold)", ms: avg }] : [], tip: `${name}: ${fmtDur(avg)} on average` };
   });
 
-  view.innerHTML = `
-    ${rangeBar}
-
+  body.innerHTML = `
     <div class="stats">
       ${stats.map(([label, value, sub]) => `
         <div class="stat"><p class="eyebrow">${label}</p><div class="stat-value">${value}</div><p class="stat-sub">${esc(sub)}</p></div>`).join("")}
@@ -659,6 +700,23 @@ function barChart(buckets, { avg = 0, labelEvery = 0 } = {}) {
       </div>
     </div>`;
 }
+
+// Custom range pickers: `change` fires once a complete, valid date is entered.
+view.addEventListener("change", (e) => {
+  const input = e.target.closest("[data-custom-row] input");
+  if (!input || !fromDateInput(input.value)) return;
+  if (input.name === "from") state.customFrom = input.value;
+  else state.customTo = input.value;
+  const [a, b] = customDates();   // normalizes a backwards entry, so the boxes match the results
+  state.customFrom = toDateInput(a);
+  state.customTo = toDateInput(b);
+  $("[data-custom-row] input[name=from]", view).value = state.customFrom;
+  $("[data-custom-row] input[name=to]", view).value = state.customTo;
+  savePref("customFrom", state.customFrom);
+  savePref("customTo", state.customTo);
+  subscribeSummary();
+  render();
+});
 
 /* ─── Tooltip ─────────────────────────────────────────── */
 
@@ -952,6 +1010,11 @@ function hourLabel(h) { return `${h % 12 || 12}${h < 12 ? "a" : "p"}`; }
 
 function toLocalInput(d) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function toDateInput(d) { return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; }
+function fromDateInput(v) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v || "");
+  return m ? new Date(+m[1], m[2] - 1, +m[3]) : null;
 }
 function fromLocalInput(v) {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(v || "");

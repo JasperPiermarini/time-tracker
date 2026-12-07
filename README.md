@@ -53,7 +53,7 @@ The home-screen app keeps its own storage separate from Safari, so you'll sign i
 - Only one timer runs at a time: starting a task stops the current one in the same write.
 - **Timer page** ends with today's total across all tasks, split by task.
 - **Week view**: tap a block to edit or delete it, or tap an empty spot to add time there. Weeks start on Monday.
-- **Summary**: pick 4 weeks / 12 weeks / 6 months / 1 year / all time to see totals, average per week and per active day,
+- **Summary**: pick 4 weeks / 12 weeks / 6 months / 1 year / all time, or **Custom** with your own from/to dates, to see totals, average per week and per active day,
   best week, a share-by-task donut, a per-week (per-month for ranges over 60 weeks) stacked chart, average per weekday, and a per-task table.
   Averages count from the week you started tracking if that's later than the range start. It only reads data; nothing is written.
 - **Archive** hides a task but keeps its history; **Delete** removes the task and all of its entries.
